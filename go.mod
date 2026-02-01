@@ -1,3 +1,7 @@
 module norbula.com/fshare
 
-go 1.23.6
+go 1.24.0
+
+toolchain go1.24.12
+
+require golang.org/x/sys v0.40.0 // indirect
