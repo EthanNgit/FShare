@@ -83,7 +83,6 @@ func addToStartup() error {
 }
 
 func installApp() error {
-	// Placeholder for installation logic
 	fmt.Println("Starting installation...")
 
 	fmt.Println("Registering context menu...")
