@@ -3,37 +3,65 @@ package main
 import (
 	"fmt"
 	"os"
-	"strings"
+	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
+
+var (
+	appDataDir  string
+	sharesFile  string
+	configFile  string
+	isInstalled bool
+)
+
+const (
+	APP_NAME = "Fshare"
+)
+
+func init() {
+	isInstalled = checkInstalled()
+}
+
+func checkInstalled() bool {
+	key, err := registry.OpenKey(registry.CLASSES_ROOT, `*\shell\GetShareLink`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	key.Close()
+
+	key, err = registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+
+	_, _, err = key.GetStringValue(APP_NAME)
+	return err == nil
+}
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "install":
 			if !isAdmin() {
-				fmt.Println("Administrator privileges are required to install the application.")
-				fmt.Println("Requesting administrator privileges...")
-				if err := runAsAdmin(); err != nil {
-					fmt.Println("Failed to obtain administrator privileges:", err)
+				if err := runAsAdmin("install"); err != nil {
 					os.Exit(1)
 				}
+				return
 			}
 			if err := installApp(); err != nil {
-				fmt.Println(err)
 				os.Exit(1)
 			}
 			return
 		case "uninstall":
 			if !isAdmin() {
-				fmt.Println("Administrator privileges are required to uninstall the application.")
-				fmt.Println("Requesting administrator privileges...")
-				if err := runAsAdmin(); err != nil {
-					fmt.Println("Failed to obtain administrator privileges:", err)
+				if err := runAsAdmin("uninstall"); err != nil {
 					os.Exit(1)
 				}
+				return
 			}
 			if err := uninstallApp(); err != nil {
 				fmt.Println(err)
@@ -51,11 +79,11 @@ func main() {
 	fmt.Println(log)
 }
 
-func runAsAdmin() error {
+func runAsAdmin(command string) error {
 	verb := "runas"
 	exe, _ := os.Executable()
 	cwd, _ := os.Getwd()
-	args := strings.Join(os.Args[1:], " ")
+	args := command
 
 	verbPtr, _ := syscall.UTF16PtrFromString(verb)
 	exePtr, _ := syscall.UTF16PtrFromString(exe)
@@ -75,6 +103,27 @@ func isAdmin() bool {
 }
 
 func registerContextMenu() error {
+	exePath, _ := os.Executable()
+	exePath = filepath.Clean(exePath)
+
+	key, _, err := registry.CreateKey(registry.CLASSES_ROOT, `*\shell\GetShareLink`, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+
+	key.SetStringValue("", "Get Shareable Link")
+	key.SetStringValue("Icon", exePath)
+
+	cmdKey, _, err := registry.CreateKey(registry.CLASSES_ROOT, `*\shell\GetShareLink\command`, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer cmdKey.Close()
+
+	command := fmt.Sprintf(`"%s" share "%%1"`, exePath)
+	cmdKey.SetStringValue("", command)
+
 	return nil
 }
 
@@ -83,25 +132,19 @@ func addToStartup() error {
 }
 
 func installApp() error {
-	fmt.Println("Starting installation...")
-
-	fmt.Println("Registering context menu...")
 	if err := registerContextMenu(); err != nil {
 		return fmt.Errorf("failed to register context menu: %v", err)
 	}
 
-	fmt.Println("Adding process to Windows startup...")
 	if err := addToStartup(); err != nil {
 		return fmt.Errorf("failed to add to startup: %v", err)
 	}
-
-	fmt.Println("Installation completed successfully.")
-
 	return nil
 }
 
 func unregisterContextMenu() error {
-	return nil
+	registry.DeleteKey(registry.CLASSES_ROOT, `*\shell\GetShareLink\command`)
+	return registry.DeleteKey(registry.CLASSES_ROOT, `*\shell\GetShareLink`)
 }
 
 func removeFromStartup() error {
@@ -109,19 +152,13 @@ func removeFromStartup() error {
 }
 
 func uninstallApp() error {
-	fmt.Println("Starting uninstallation...")
-
-	fmt.Println("Unregistering context menu...")
 	if err := unregisterContextMenu(); err != nil {
 		return fmt.Errorf("failed to unregister context menu: %v", err)
 	}
 
-	fmt.Println("Removing process from Windows startup...")
 	if err := removeFromStartup(); err != nil {
 		return fmt.Errorf("failed to remove from startup: %v", err)
 	}
-
-	fmt.Println("Uninstallation completed successfully.")
 
 	return nil
 }
