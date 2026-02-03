@@ -1,15 +1,21 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
-	"log"
+	"mime"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/atotto/clipboard"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 var (
@@ -69,6 +75,18 @@ func main() {
 				fmt.Println(err)
 				os.Exit(1)
 			}
+			return
+		case "share":
+			if len(os.Args) < 3 {
+				fmt.Println("No file path provided to share")
+				return
+			}
+			url, err := handleShare(os.Args[2])
+			if err != nil {
+				fmt.Println("Error sharing file:", err)
+				os.Exit(1)
+			}
+			copyToClipboard(url)
 			return
 		case "daemon":
 			runDaemon()
@@ -185,24 +203,113 @@ func uninstallApp() error {
 	return nil
 }
 
-func runDaemon() {
-	// Create a log file for the daemon
-	logFile, err := os.OpenFile(filepath.Join(os.TempDir(), "fshare_daemon.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err == nil {
-		defer logFile.Close()
-		log.SetOutput(logFile)
+func openDB() (*sql.DB, error) {
+	dbPath := filepath.Join(os.Getenv("APPDATA"), "Fshare", "fshare.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		return nil, err
+	}
+	_, err = db.Exec(`
+        CREATE TABLE IF NOT EXISTS links(
+            id TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            mime TEXT,
+            created_at INTEGER,
+            hits INTEGER DEFAULT 0
+        );
+    `)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func copyToClipboard(s string) error {
+	return clipboard.WriteAll(s)
+}
+
+func handleShare(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return "", fmt.Errorf("invalid file")
 	}
 
-	log.Println("Daemon started")
+	db, err := openDB()
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
 
-	// Main daemon loop - prints "Hello world" every 10 seconds
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
+	id := generateID()
+	mimeType := mime.TypeByExtension(filepath.Ext(path))
 
-	for {
-		select {
-		case <-ticker.C:
-			log.Println("Hello world")
+	_, err = db.Exec(
+		`INSERT INTO links(id, path, mime, created_at) VALUES(?,?,?,?)`,
+		id, path, mimeType, time.Now().Unix(),
+	)
+	if err != nil {
+		return "", err
+	}
+
+	return "http://localhost:8080/" + id, nil
+}
+
+func runDaemon() error {
+	db, err := openDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/")
+		if id == "" {
+			w.Write([]byte("Fshare running"))
+			return
 		}
+
+		var path, mimeType string
+		err := db.QueryRow(`SELECT path, mime FROM links WHERE id=?`, id).Scan(&path, &mimeType)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+
+		file, err := os.Open(path)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer file.Close()
+
+		if mimeType == "" {
+			mimeType = mime.TypeByExtension(filepath.Ext(path))
+		}
+		if mimeType != "" {
+			w.Header().Set("Content-Type", mimeType)
+		}
+
+		// For non-media files, force download:
+		if !strings.HasPrefix(mimeType, "image/") && !strings.HasPrefix(mimeType, "video/") {
+			w.Header().Set("Content-Disposition", "attachment")
+		}
+
+		info, _ := file.Stat()
+		http.ServeContent(w, r, filepath.Base(path), info.ModTime(), file)
+	})
+
+	return http.ListenAndServe("127.0.0.1:8080", nil)
+}
+
+func generateID() string {
+	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	b := make([]byte, 8)
+	for i := range b {
+		b[i] = charset[time.Now().UnixNano()%int64(len(charset))]
 	}
+	return string(b)
 }
