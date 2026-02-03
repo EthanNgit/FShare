@@ -2,9 +2,11 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -68,6 +70,9 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "daemon":
+			runDaemon()
+			return
 		default:
 			var log = fmt.Sprintf("Invalid argument provided \"%s\"", os.Args[1])
 			fmt.Println(log)
@@ -75,7 +80,7 @@ func main() {
 		}
 	}
 
-	var log = fmt.Sprintf("No arguments provided. Usage: %s [install|uninstall]", os.Args[0])
+	var log = fmt.Sprintf("No arguments provided. Usage: %s [install|uninstall|daemon]", os.Args[0])
 	fmt.Println(log)
 }
 
@@ -128,7 +133,18 @@ func registerContextMenu() error {
 }
 
 func addToStartup() error {
-	return nil
+	exePath, _ := os.Executable()
+	exePath = filepath.Clean(exePath)
+
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+
+	// Run the daemon mode on startup
+	command := fmt.Sprintf(`"%s" daemon`, exePath)
+	return key.SetStringValue(APP_NAME, command)
 }
 
 func installApp() error {
@@ -148,7 +164,13 @@ func unregisterContextMenu() error {
 }
 
 func removeFromStartup() error {
-	return nil
+	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+
+	return key.DeleteValue(APP_NAME)
 }
 
 func uninstallApp() error {
@@ -161,4 +183,26 @@ func uninstallApp() error {
 	}
 
 	return nil
+}
+
+func runDaemon() {
+	// Create a log file for the daemon
+	logFile, err := os.OpenFile(filepath.Join(os.TempDir(), "fshare_daemon.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err == nil {
+		defer logFile.Close()
+		log.SetOutput(logFile)
+	}
+
+	log.Println("Daemon started")
+
+	// Main daemon loop - prints "Hello world" every 10 seconds
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			log.Println("Hello world")
+		}
+	}
 }
