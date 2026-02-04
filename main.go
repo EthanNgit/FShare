@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"mime"
@@ -342,7 +343,27 @@ func handleShare(path string) (string, error) {
 		return "", err
 	}
 
-	return "http://localhost:8080/" + id, nil
+	// Read hostname from config
+	configFile := filepath.Join(os.Getenv("APPDATA"), "Fshare", "tunnel.txt")
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		return "http://localhost:8080/" + id, nil
+	}
+
+	config := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 {
+			config[parts[0]] = strings.TrimSpace(parts[1])
+		}
+	}
+
+	hostname := config["hostname"]
+	if hostname == "" {
+		return "http://localhost:8080/" + id, nil
+	}
+
+	return "https://" + hostname + "/" + id, nil
 }
 
 func runDaemon() error {
@@ -476,7 +497,16 @@ func generateID() string {
 	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	b := make([]byte, 8)
 	for i := range b {
-		b[i] = charset[time.Now().UnixNano()%int64(len(charset))]
+		var randByte [1]byte
+		for {
+			if _, err := rand.Read(randByte[:]); err != nil {
+				continue
+			}
+			if int(randByte[0]) < len(charset) {
+				b[i] = charset[randByte[0]%byte(len(charset))]
+				break
+			}
+		}
 	}
 	return string(b)
 }
