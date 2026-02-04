@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"database/sql"
 	"fmt"
 	"mime"
 	"net/http"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -19,10 +22,11 @@ import (
 )
 
 var (
-	appDataDir  string
-	sharesFile  string
-	configFile  string
-	isInstalled bool
+	appDataDir     string
+	sharesFile     string
+	configFile     string
+	isInstalled    bool
+	cloudflaredCmd *exec.Cmd
 )
 
 const (
@@ -60,9 +64,16 @@ func main() {
 				}
 				return
 			}
+			ensureConsole()
 			if err := installApp(); err != nil {
+				fmt.Println("Installation failed:", err)
+				fmt.Println("\nPress Enter to exit...")
+				fmt.Scanln()
 				os.Exit(1)
 			}
+			fmt.Println("Installation completed successfully!")
+			fmt.Println("\nPress Enter to exit...")
+			fmt.Scanln()
 			return
 		case "uninstall":
 			if !isAdmin() {
@@ -71,10 +82,16 @@ func main() {
 				}
 				return
 			}
+			ensureConsole()
 			if err := uninstallApp(); err != nil {
-				fmt.Println(err)
+				fmt.Println("Uninstallation failed:", err)
+				fmt.Println("\nPress Enter to exit...")
+				fmt.Scanln()
 				os.Exit(1)
 			}
+			fmt.Println("Uninstallation completed successfully!")
+			fmt.Println("\nPress Enter to exit...")
+			fmt.Scanln()
 			return
 		case "share":
 			if len(os.Args) < 3 {
@@ -125,6 +142,27 @@ func isAdmin() bool {
 	return err == nil
 }
 
+func ensureConsole() {
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	getConsoleWindow := kernel32.NewProc("GetConsoleWindow")
+	allocConsole := kernel32.NewProc("AllocConsole")
+
+	ret, _, _ := getConsoleWindow.Call()
+	if ret != 0 {
+		return
+	}
+
+	_, _, _ = allocConsole.Call()
+
+	if out, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
+		os.Stdout = out
+		os.Stderr = out
+	}
+	if in, err := os.OpenFile("CONIN$", os.O_RDONLY, 0); err == nil {
+		os.Stdin = in
+	}
+}
+
 func registerContextMenu() error {
 	exePath, _ := os.Executable()
 	exePath = filepath.Clean(exePath)
@@ -165,7 +203,40 @@ func addToStartup() error {
 	return key.SetStringValue(APP_NAME, command)
 }
 
+func createCloudflaredConfig(tunnelID, hostname, port string) error {
+	appDataDir := filepath.Join(os.Getenv("APPDATA"), "Fshare")
+	if err := os.MkdirAll(appDataDir, 0755); err != nil {
+		return err
+	}
+
+	configFile := filepath.Join(appDataDir, "tunnel.txt")
+	configData := fmt.Sprintf("tunnel_id=%s\nhostname=%s\nport=%s\n", tunnelID, hostname, port)
+	return os.WriteFile(configFile, []byte(configData), 0644)
+}
+
 func installApp() error {
+	// Prompt for tunnel configuration
+	fmt.Println("\n=== Cloudflare Tunnel Configuration ===")
+	fmt.Print("Enter your Cloudflare Tunnel ID: ")
+	var tunnelID string
+	fmt.Scanln(&tunnelID)
+
+	fmt.Print("Enter your tunnel hostname (e.g., example.yourdomain.com): ")
+	var hostname string
+	fmt.Scanln(&hostname)
+
+	fmt.Print("Enter local port (default 8080): ")
+	var port string
+	fmt.Scanln(&port)
+	if port == "" {
+		port = "8080"
+	}
+
+	// Create tunnel config
+	if err := createCloudflaredConfig(tunnelID, hostname, port); err != nil {
+		return fmt.Errorf("failed to create tunnel config: %v", err)
+	}
+
 	if err := registerContextMenu(); err != nil {
 		return fmt.Errorf("failed to register context menu: %v", err)
 	}
@@ -173,6 +244,12 @@ func installApp() error {
 	if err := addToStartup(); err != nil {
 		return fmt.Errorf("failed to add to startup: %v", err)
 	}
+
+	// Start the daemon
+	fmt.Println("\nStarting daemon...")
+	go runDaemon()
+	time.Sleep(2 * time.Second)
+
 	return nil
 }
 
@@ -192,13 +269,23 @@ func removeFromStartup() error {
 }
 
 func uninstallApp() error {
+	fmt.Println("=== Fshare Uninstallation ===")
+	fmt.Println()
+
+	fmt.Println("Unregistering context menu...")
 	if err := unregisterContextMenu(); err != nil {
 		return fmt.Errorf("failed to unregister context menu: %v", err)
 	}
 
+	fmt.Println("Removing daemon from Windows startup...")
 	if err := removeFromStartup(); err != nil {
 		return fmt.Errorf("failed to remove from startup: %v", err)
 	}
+
+	fmt.Println()
+	fmt.Println("Uninstallation completed!")
+	fmt.Print("Press Enter to exit...")
+	bufio.NewReader(os.Stdin).ReadString('\n')
 
 	return nil
 }
@@ -265,6 +352,12 @@ func runDaemon() error {
 	}
 	defer db.Close()
 
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	go startCloudflaredTunnel()
+	go monitorCloudflared()
+
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/")
 		if id == "" {
@@ -302,7 +395,81 @@ func runDaemon() error {
 		http.ServeContent(w, r, filepath.Base(path), info.ModTime(), file)
 	})
 
+	go func() {
+		<-sigChan
+		stopCloudflared()
+		os.Exit(0)
+	}()
+
 	return http.ListenAndServe("127.0.0.1:8080", nil)
+}
+
+func resolveCloudflaredPath() string {
+	defaultPath := `C:\Program Files (x86)\cloudflared\cloudflared.exe`
+	if _, err := os.Stat(defaultPath); err == nil {
+		return defaultPath
+	}
+	return "cloudflared"
+}
+
+func startCloudflaredTunnel() {
+	configFile := filepath.Join(os.Getenv("APPDATA"), "Fshare", "tunnel.txt")
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		return
+	}
+
+	config := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 {
+			config[parts[0]] = strings.TrimSpace(parts[1])
+		}
+	}
+
+	tunnelID := config["tunnel_id"]
+	if tunnelID == "" {
+		return
+	}
+
+	time.Sleep(500 * time.Millisecond)
+
+	logFile := filepath.Join(os.Getenv("APPDATA"), "Fshare", "cloudflared.log")
+	f, _ := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if f != nil {
+		defer f.Close()
+	}
+
+	cloudflaredPath := resolveCloudflaredPath()
+	cmd := exec.Command(cloudflaredPath, "tunnel", "run", tunnelID)
+	if f != nil {
+		cmd.Stdout = f
+		cmd.Stderr = f
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cloudflaredCmd = cmd
+	_ = cmd.Start()
+}
+
+func monitorCloudflared() {
+	for {
+		time.Sleep(1 * time.Second)
+		if cloudflaredCmd == nil || cloudflaredCmd.Process == nil {
+			continue
+		}
+
+		err := cloudflaredCmd.Wait()
+		if err == nil || err.Error() != "signal: terminated" {
+			time.Sleep(2 * time.Second)
+			startCloudflaredTunnel()
+		}
+	}
+}
+
+func stopCloudflared() {
+	if cloudflaredCmd != nil && cloudflaredCmd.Process != nil {
+		_ = cloudflaredCmd.Process.Kill()
+	}
 }
 
 func generateID() string {
