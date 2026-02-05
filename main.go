@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -28,6 +29,7 @@ var (
 	configFile     string
 	isInstalled    bool
 	cloudflaredCmd *exec.Cmd
+	cloudflaredJob windows.Handle
 )
 
 const (
@@ -372,6 +374,7 @@ func runDaemon() error {
 		return err
 	}
 	defer db.Close()
+	defer closeCloudflaredJob()
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -419,6 +422,7 @@ func runDaemon() error {
 	go func() {
 		<-sigChan
 		stopCloudflared()
+		closeCloudflaredJob()
 		os.Exit(0)
 	}()
 
@@ -469,7 +473,10 @@ func startCloudflaredTunnel() {
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cloudflaredCmd = cmd
-	_ = cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	_ = assignCloudflaredToJob(cmd)
 }
 
 func monitorCloudflared() {
@@ -490,6 +497,60 @@ func monitorCloudflared() {
 func stopCloudflared() {
 	if cloudflaredCmd != nil && cloudflaredCmd.Process != nil {
 		_ = cloudflaredCmd.Process.Kill()
+	}
+}
+
+func ensureCloudflaredJob() (windows.Handle, error) {
+	if cloudflaredJob != 0 {
+		return cloudflaredJob, nil
+	}
+
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
+	}
+
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+
+	_, err = windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	)
+	if err != nil {
+		windows.CloseHandle(job)
+		return 0, err
+	}
+
+	cloudflaredJob = job
+	return cloudflaredJob, nil
+}
+
+func assignCloudflaredToJob(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+
+	job, err := ensureCloudflaredJob()
+	if err != nil {
+		return err
+	}
+
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(proc)
+
+	return windows.AssignProcessToJobObject(job, proc)
+}
+
+func closeCloudflaredJob() {
+	if cloudflaredJob != 0 {
+		windows.CloseHandle(cloudflaredJob)
+		cloudflaredJob = 0
 	}
 }
 
