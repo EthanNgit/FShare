@@ -54,10 +54,13 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "install":
+			// Handles installation through cmd window
 			handleInstall()
 		case "uninstall":
+			// Handles uninstallation through cmd window
+			// Return early to avoid reinstallation
 			handleUninstall()
-			return // Exit after uninstalling to avoid default behavior
+			return
 		case "share":
 			if len(os.Args) < 3 {
 				fmt.Println("No file path provided to share")
@@ -79,9 +82,8 @@ func main() {
 		}
 	}
 
-	isInstalled = checkInstalled()
-
 	// Default behavior
+	isInstalled = checkInstalled()
 	if !isInstalled {
 		handleInstall()
 	}
