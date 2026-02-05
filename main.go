@@ -109,6 +109,7 @@ func handleInstall() {
 	fmt.Println("Installation completed successfully!")
 	fmt.Println("\nPress Enter to exit...")
 	fmt.Scanln()
+	os.Exit(0)
 }
 
 func installApp() error {
@@ -162,6 +163,7 @@ func handleUninstall() {
 	fmt.Println("Uninstallation completed successfully!")
 	fmt.Println("\nPress Enter to exit...")
 	fmt.Scanln()
+	os.Exit(0)
 }
 
 func uninstallApp() error {
