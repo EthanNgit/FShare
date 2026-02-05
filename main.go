@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"mime"
@@ -33,10 +32,6 @@ const (
 	APP_NAME = "Fshare"
 )
 
-func init() {
-	isInstalled = checkInstalled()
-}
-
 func checkInstalled() bool {
 	key, err := registry.OpenKey(registry.CLASSES_ROOT, `*\shell\GetShareLink`, registry.QUERY_VALUE)
 	if err != nil {
@@ -56,7 +51,7 @@ func checkInstalled() bool {
 
 func main() {
 	// Handle command-line arguments
-	if len(os.Args) >= 1 {
+	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "install":
 			handleInstall()
@@ -84,13 +79,15 @@ func main() {
 		}
 	}
 
+	isInstalled = checkInstalled()
+
 	// Default behavior
 	if !isInstalled {
 		handleInstall()
-	} else {
-		if err := runDaemonWithTray(); err != nil {
-			fmt.Println("Daemon error:", err)
-		}
+	}
+
+	if err := runDaemonWithTray(); err != nil {
+		fmt.Println("Daemon error:", err)
 	}
 }
 
@@ -180,11 +177,6 @@ func uninstallApp() error {
 	if err := removeFromStartup(); err != nil {
 		return fmt.Errorf("failed to remove from startup: %v", err)
 	}
-
-	fmt.Println()
-	fmt.Println("Uninstallation completed!")
-	fmt.Print("Press Enter to exit...")
-	bufio.NewReader(os.Stdin).ReadString('\n')
 
 	return nil
 }
