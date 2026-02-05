@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/atotto/clipboard"
+	"github.com/getlantern/systray"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -109,7 +111,9 @@ func main() {
 			copyToClipboard(url)
 			return
 		case "daemon":
-			runDaemon()
+			if err := runDaemonWithTray(); err != nil {
+				fmt.Println("Daemon error:", err)
+			}
 			return
 		default:
 			var log = fmt.Sprintf("Invalid argument provided \"%s\"", os.Args[1])
@@ -369,20 +373,79 @@ func handleShare(path string) (string, error) {
 }
 
 func runDaemon() error {
-	db, err := openDB()
+	server, cleanup, err := createDaemonServer()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-	defer closeCloudflaredJob()
+	defer cleanup()
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
+	go func() {
+		<-sigChan
+		_ = server.Shutdown(context.Background())
+		cleanup()
+		os.Exit(0)
+	}()
+
+	return server.ListenAndServe()
+}
+
+func runDaemonWithTray() error {
+	server, cleanup, err := createDaemonServer()
+	if err != nil {
+		return err
+	}
+
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		<-sigChan
+		systray.Quit()
+	}()
+
+	go func() {
+		err := server.ListenAndServe()
+		if err != nil && err != http.ErrServerClosed {
+			// Ignore server errors here; tray exit will clean up.
+		}
+	}()
+
+	systray.Run(func() {
+		systray.SetIcon(trayIcon)
+		systray.SetTooltip("Fshare running")
+		mQuit := systray.AddMenuItem("Quit", "Stop Fshare")
+		go func() {
+			<-mQuit.ClickedCh
+			systray.Quit()
+		}()
+	}, func() {
+		_ = server.Shutdown(context.Background())
+		cleanup()
+	})
+
+	return nil
+}
+
+func createDaemonServer() (*http.Server, func(), error) {
+	db, err := openDB()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	cleanup := func() {
+		stopCloudflared()
+		closeCloudflaredJob()
+		_ = db.Close()
+	}
+
 	go startCloudflaredTunnel()
 	go monitorCloudflared()
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/")
 		if id == "" {
 			w.Write([]byte("Fshare running"))
@@ -419,14 +482,8 @@ func runDaemon() error {
 		http.ServeContent(w, r, filepath.Base(path), info.ModTime(), file)
 	})
 
-	go func() {
-		<-sigChan
-		stopCloudflared()
-		closeCloudflaredJob()
-		os.Exit(0)
-	}()
-
-	return http.ListenAndServe("127.0.0.1:8080", nil)
+	server := &http.Server{Addr: "127.0.0.1:8080", Handler: mux}
+	return server, cleanup, nil
 }
 
 func resolveCloudflaredPath() string {
