@@ -17,7 +17,6 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
-	"github.com/atotto/clipboard"
 	"github.com/getlantern/systray"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -60,23 +59,7 @@ func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "install":
-			if !isAdmin() {
-				if err := runAsAdmin("install"); err != nil {
-					os.Exit(1)
-				}
-				return
-			}
-			ensureConsole()
-			if err := installApp(); err != nil {
-				fmt.Println("Installation failed:", err)
-				fmt.Println("\nPress Enter to exit...")
-				fmt.Scanln()
-				os.Exit(1)
-			}
-			fmt.Println("Installation completed successfully!")
-			fmt.Println("\nPress Enter to exit...")
-			fmt.Scanln()
-			return
+			handleInstall()
 		case "uninstall":
 			if !isAdmin() {
 				if err := runAsAdmin("uninstall"); err != nil {
@@ -119,8 +102,32 @@ func main() {
 		}
 	}
 
-	var log = fmt.Sprintf("No arguments provided. Usage: %s [install|uninstall|daemon]", os.Args[0])
-	fmt.Println(log)
+	if !isInstalled {
+		handleInstall()
+	} else {
+		if err := runDaemonWithTray(); err != nil {
+			fmt.Println("Daemon error:", err)
+		}
+	}
+}
+
+func handleInstall() {
+	if !isAdmin() {
+		if err := runAsAdmin("install"); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	ensureConsole()
+	if err := installApp(); err != nil {
+		fmt.Println("Installation failed:", err)
+		fmt.Println("\nPress Enter to exit...")
+		fmt.Scanln()
+		os.Exit(1)
+	}
+	fmt.Println("Installation completed successfully!")
+	fmt.Println("\nPress Enter to exit...")
+	fmt.Scanln()
 }
 
 func runAsAdmin(command string) error {
@@ -281,10 +288,6 @@ func uninstallApp() error {
 	bufio.NewReader(os.Stdin).ReadString('\n')
 
 	return nil
-}
-
-func copyToClipboard(s string) error {
-	return clipboard.WriteAll(s)
 }
 
 func handleShare(path string) (string, error) {
