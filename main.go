@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -56,66 +55,53 @@ func checkInstalled() bool {
 }
 
 func main() {
-	// Default behavior
-	if len(os.Args) <= 1 {
-		if !isInstalled {
-			if !isAdmin() {
-				if err := runAsAdmin("install"); err != nil {
-					os.Exit(1)
-				}
-				return
+	// Handle command-line arguments
+	if len(os.Args) >= 1 {
+		switch os.Args[1] {
+		case "install":
+			handleInstall()
+		case "uninstall":
+			handleUninstall()
+			return // Exit after uninstalling to avoid default behavior
+		case "share":
+			if len(os.Args) < 3 {
+				fmt.Println("No file path provided to share")
+				os.Exit(1)
 			}
 
-			handleInstall()
-		} else {
-			if err := runDaemonWithTray(); err != nil {
-				fmt.Println("Daemon error:", err)
+			url, err := handleShare(os.Args[2])
+			if err != nil {
+				fmt.Println("Error sharing file:", err)
+				os.Exit(1)
 			}
+
+			copyToClipboard(url)
+			return
+		default:
+			var log = fmt.Sprintf("Invalid argument provided \"%s\"", os.Args[1])
+			fmt.Println(log)
+			os.Exit(1)
 		}
 	}
 
-	// Handle command-line arguments
-	switch os.Args[1] {
-	case "install":
-		if !isAdmin() {
-			if err := runAsAdmin("install"); err != nil {
-				os.Exit(1)
-			}
-			return
-		}
-
+	// Default behavior
+	if !isInstalled {
 		handleInstall()
-	case "uninstall":
-		if !isAdmin() {
-			if err := runAsAdmin("uninstall"); err != nil {
-				os.Exit(1)
-			}
-			return
+	} else {
+		if err := runDaemonWithTray(); err != nil {
+			fmt.Println("Daemon error:", err)
 		}
-
-		handleUninstall()
-		return
-	case "share":
-		if len(os.Args) < 3 {
-			fmt.Println("No file path provided to share")
-			return
-		}
-
-		url, err := handleShare(os.Args[2])
-		if err != nil {
-			fmt.Println("Error sharing file:", err)
-			os.Exit(1)
-		}
-		copyToClipboard(url)
-		return
-	default:
-		var log = fmt.Sprintf("Invalid argument provided \"%s\"", os.Args[1])
-		fmt.Println(log)
-		os.Exit(1)
 	}
 }
 
 func handleInstall() {
+	if !isAdmin() {
+		if err := runAsAdmin("install"); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
 	ensureConsole()
 	if err := installApp(); err != nil {
 		fmt.Println("Installation failed:", err)
@@ -162,6 +148,13 @@ func installApp() error {
 }
 
 func handleUninstall() {
+	if !isAdmin() {
+		if err := runAsAdmin("uninstall"); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
 	ensureConsole()
 	if err := uninstallApp(); err != nil {
 		fmt.Println("Uninstallation failed:", err)
@@ -270,52 +263,6 @@ func removeFromStartup() error {
 	defer key.Close()
 
 	return key.DeleteValue(APP_NAME)
-}
-
-func handleShare(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return "", fmt.Errorf("invalid file")
-	}
-
-	db, err := openDB()
-	if err != nil {
-		return "", err
-	}
-	defer db.Close()
-
-	id := generateID()
-	mimeType := mime.TypeByExtension(filepath.Ext(path))
-
-	_, err = db.Exec(
-		`INSERT INTO links(id, path, mime, created_at) VALUES(?,?,?,?)`,
-		id, path, mimeType, time.Now().Unix(),
-	)
-	if err != nil {
-		return "", err
-	}
-
-	// Read hostname from config
-	configFile := filepath.Join(os.Getenv("APPDATA"), "Fshare", "tunnel.txt")
-	data, err := os.ReadFile(configFile)
-	if err != nil {
-		return "http://localhost:8080/" + id, nil
-	}
-
-	config := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			config[parts[0]] = strings.TrimSpace(parts[1])
-		}
-	}
-
-	hostname := config["hostname"]
-	if hostname == "" {
-		return "http://localhost:8080/" + id, nil
-	}
-
-	return "https://" + hostname + "/" + id, nil
 }
 
 func runDaemonWithTray() error {
