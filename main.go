@@ -56,68 +56,66 @@ func checkInstalled() bool {
 }
 
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "install":
-			handleInstall()
-		case "uninstall":
+	// Default behavior
+	if len(os.Args) <= 1 {
+		if !isInstalled {
 			if !isAdmin() {
-				if err := runAsAdmin("uninstall"); err != nil {
+				if err := runAsAdmin("install"); err != nil {
 					os.Exit(1)
 				}
 				return
 			}
-			ensureConsole()
-			if err := uninstallApp(); err != nil {
-				fmt.Println("Uninstallation failed:", err)
-				fmt.Println("\nPress Enter to exit...")
-				fmt.Scanln()
-				os.Exit(1)
-			}
-			fmt.Println("Uninstallation completed successfully!")
-			fmt.Println("\nPress Enter to exit...")
-			fmt.Scanln()
-			return
-		case "share":
-			if len(os.Args) < 3 {
-				fmt.Println("No file path provided to share")
-				return
-			}
-			url, err := handleShare(os.Args[2])
-			if err != nil {
-				fmt.Println("Error sharing file:", err)
-				os.Exit(1)
-			}
-			copyToClipboard(url)
-			return
-		case "daemon":
+
+			handleInstall()
+		} else {
 			if err := runDaemonWithTray(); err != nil {
 				fmt.Println("Daemon error:", err)
 			}
-			return
-		default:
-			var log = fmt.Sprintf("Invalid argument provided \"%s\"", os.Args[1])
-			fmt.Println(log)
-			return
 		}
 	}
 
-	if !isInstalled {
-		handleInstall()
-	} else {
-		if err := runDaemonWithTray(); err != nil {
-			fmt.Println("Daemon error:", err)
+	// Handle command-line arguments
+	switch os.Args[1] {
+	case "install":
+		if !isAdmin() {
+			if err := runAsAdmin("install"); err != nil {
+				os.Exit(1)
+			}
+			return
 		}
+
+		handleInstall()
+	case "uninstall":
+		if !isAdmin() {
+			if err := runAsAdmin("uninstall"); err != nil {
+				os.Exit(1)
+			}
+			return
+		}
+
+		handleUninstall()
+		return
+	case "share":
+		if len(os.Args) < 3 {
+			fmt.Println("No file path provided to share")
+			return
+		}
+
+		url, err := handleShare(os.Args[2])
+		if err != nil {
+			fmt.Println("Error sharing file:", err)
+			os.Exit(1)
+		}
+		copyToClipboard(url)
+		return
+	default:
+		var log = fmt.Sprintf("Invalid argument provided \"%s\"", os.Args[1])
+		fmt.Println(log)
+		os.Exit(1)
 	}
 }
 
 func handleInstall() {
-	if !isAdmin() {
-		if err := runAsAdmin("install"); err != nil {
-			os.Exit(1)
-		}
-		return
-	}
 	ensureConsole()
 	if err := installApp(); err != nil {
 		fmt.Println("Installation failed:", err)
@@ -130,27 +128,72 @@ func handleInstall() {
 	fmt.Scanln()
 }
 
-func runAsAdmin(command string) error {
-	verb := "runas"
-	exe, _ := os.Executable()
-	cwd, _ := os.Getwd()
-	args := command
+func installApp() error {
+	// Prompt for tunnel configuration
+	fmt.Println("\n=== Cloudflare Tunnel Configuration ===")
+	fmt.Print("Enter your Cloudflare Tunnel ID: ")
+	var tunnelID string
+	fmt.Scanln(&tunnelID)
 
-	verbPtr, _ := syscall.UTF16PtrFromString(verb)
-	exePtr, _ := syscall.UTF16PtrFromString(exe)
-	cwdPtr, _ := syscall.UTF16PtrFromString(cwd)
-	argPtr, _ := syscall.UTF16PtrFromString(args)
+	fmt.Print("Enter your tunnel hostname (e.g., example.yourdomain.com): ")
+	var hostname string
+	fmt.Scanln(&hostname)
 
-	var showCmd int32 = 1
+	fmt.Print("Enter local port (default 8080): ")
+	var port string
+	fmt.Scanln(&port)
+	if port == "" {
+		port = "8080"
+	}
 
-	err := windows.ShellExecute(0, verbPtr, exePtr, argPtr, cwdPtr, showCmd)
+	// Create tunnel config
+	if err := createCloudflaredConfig(tunnelID, hostname, port); err != nil {
+		return fmt.Errorf("failed to create tunnel config: %v", err)
+	}
 
-	return err
+	if err := registerContextMenu(); err != nil {
+		return fmt.Errorf("failed to register context menu: %v", err)
+	}
+
+	if err := addToStartup(); err != nil {
+		return fmt.Errorf("failed to add to startup: %v", err)
+	}
+	return nil
 }
 
-func isAdmin() bool {
-	_, err := os.Open("\\\\.\\PHYSICALDRIVE0")
-	return err == nil
+func handleUninstall() {
+	ensureConsole()
+	if err := uninstallApp(); err != nil {
+		fmt.Println("Uninstallation failed:", err)
+		fmt.Println("\nPress Enter to exit...")
+		fmt.Scanln()
+		os.Exit(1)
+	}
+	fmt.Println("Uninstallation completed successfully!")
+	fmt.Println("\nPress Enter to exit...")
+	fmt.Scanln()
+}
+
+func uninstallApp() error {
+	fmt.Println("=== Fshare Uninstallation ===")
+	fmt.Println()
+
+	fmt.Println("Unregistering context menu...")
+	if err := unregisterContextMenu(); err != nil {
+		return fmt.Errorf("failed to unregister context menu: %v", err)
+	}
+
+	fmt.Println("Removing daemon from Windows startup...")
+	if err := removeFromStartup(); err != nil {
+		return fmt.Errorf("failed to remove from startup: %v", err)
+	}
+
+	fmt.Println()
+	fmt.Println("Uninstallation completed!")
+	fmt.Print("Press Enter to exit...")
+	bufio.NewReader(os.Stdin).ReadString('\n')
+
+	return nil
 }
 
 func ensureConsole() {
@@ -214,45 +257,6 @@ func addToStartup() error {
 	return key.SetStringValue(APP_NAME, command)
 }
 
-func installApp() error {
-	// Prompt for tunnel configuration
-	fmt.Println("\n=== Cloudflare Tunnel Configuration ===")
-	fmt.Print("Enter your Cloudflare Tunnel ID: ")
-	var tunnelID string
-	fmt.Scanln(&tunnelID)
-
-	fmt.Print("Enter your tunnel hostname (e.g., example.yourdomain.com): ")
-	var hostname string
-	fmt.Scanln(&hostname)
-
-	fmt.Print("Enter local port (default 8080): ")
-	var port string
-	fmt.Scanln(&port)
-	if port == "" {
-		port = "8080"
-	}
-
-	// Create tunnel config
-	if err := createCloudflaredConfig(tunnelID, hostname, port); err != nil {
-		return fmt.Errorf("failed to create tunnel config: %v", err)
-	}
-
-	if err := registerContextMenu(); err != nil {
-		return fmt.Errorf("failed to register context menu: %v", err)
-	}
-
-	if err := addToStartup(); err != nil {
-		return fmt.Errorf("failed to add to startup: %v", err)
-	}
-
-	// Start the daemon
-	fmt.Println("\nStarting daemon...")
-	go runDaemon()
-	time.Sleep(2 * time.Second)
-
-	return nil
-}
-
 func unregisterContextMenu() error {
 	registry.DeleteKey(registry.CLASSES_ROOT, `*\shell\GetShareLink\command`)
 	return registry.DeleteKey(registry.CLASSES_ROOT, `*\shell\GetShareLink`)
@@ -266,28 +270,6 @@ func removeFromStartup() error {
 	defer key.Close()
 
 	return key.DeleteValue(APP_NAME)
-}
-
-func uninstallApp() error {
-	fmt.Println("=== Fshare Uninstallation ===")
-	fmt.Println()
-
-	fmt.Println("Unregistering context menu...")
-	if err := unregisterContextMenu(); err != nil {
-		return fmt.Errorf("failed to unregister context menu: %v", err)
-	}
-
-	fmt.Println("Removing daemon from Windows startup...")
-	if err := removeFromStartup(); err != nil {
-		return fmt.Errorf("failed to remove from startup: %v", err)
-	}
-
-	fmt.Println()
-	fmt.Println("Uninstallation completed!")
-	fmt.Print("Press Enter to exit...")
-	bufio.NewReader(os.Stdin).ReadString('\n')
-
-	return nil
 }
 
 func handleShare(path string) (string, error) {
@@ -334,26 +316,6 @@ func handleShare(path string) (string, error) {
 	}
 
 	return "https://" + hostname + "/" + id, nil
-}
-
-func runDaemon() error {
-	server, cleanup, err := createDaemonServer()
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-sigChan
-		_ = server.Shutdown(context.Background())
-		cleanup()
-		os.Exit(0)
-	}()
-
-	return server.ListenAndServe()
 }
 
 func runDaemonWithTray() error {
