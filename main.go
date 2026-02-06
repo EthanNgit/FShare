@@ -209,6 +209,7 @@ func ensureConsole() {
 func registerContextMenu() error {
 	exePath, _ := os.Executable()
 	exePath = filepath.Clean(exePath)
+	iconPath := filepath.Join(filepath.Dir(exePath), "fshare.ico")
 
 	key, _, err := registry.CreateKey(registry.CLASSES_ROOT, `*\shell\GetShareLink`, registry.SET_VALUE)
 	if err != nil {
@@ -217,7 +218,7 @@ func registerContextMenu() error {
 	defer key.Close()
 
 	key.SetStringValue("", "Get Shareable Link")
-	key.SetStringValue("Icon", exePath)
+	key.SetStringValue("Icon", iconPath)
 
 	cmdKey, _, err := registry.CreateKey(registry.CLASSES_ROOT, `*\shell\GetShareLink\command`, registry.SET_VALUE)
 	if err != nil {
