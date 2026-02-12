@@ -243,7 +243,7 @@ func addToStartup() error {
 	defer key.Close()
 
 	// Run the daemon mode on startup
-	command := fmt.Sprintf(`"%s" daemon`, exePath)
+	command := fmt.Sprintf(`"%s"`, exePath)
 	return key.SetStringValue(APP_NAME, command)
 }
 
