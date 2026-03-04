@@ -263,6 +263,7 @@ func removeFromStartup() error {
 }
 
 func runDaemonWithTray() error {
+	detachConsole()
 	server, cleanup, err := createDaemonServer()
 	if err != nil {
 		return err
@@ -354,4 +355,10 @@ func createDaemonServer() (*http.Server, func(), error) {
 
 	server := &http.Server{Addr: "127.0.0.1:8080", Handler: mux}
 	return server, cleanup, nil
+}
+
+func detachConsole() {
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	freeConsole := kernel32.NewProc("FreeConsole")
+	freeConsole.Call()
 }
