@@ -1,6 +1,6 @@
 # Fshare
 
-Fshare is a small Windows tray app (~20mb background memory usage) that generates shareable links to share with friends using local files and a Cloudflare Tunnel.
+Fshare is a self-hosted small Windows tray app (~20mb background memory usage) that generates shareable links to share with friends using local files through a cloudflare tunnel.
 
 ## Features
 
@@ -13,7 +13,6 @@ Fshare is a small Windows tray app (~20mb background memory usage) that generate
 
 - Windows 10/11
 - Go (for building)
-- Cloudflare Tunnel (cloudflared) available in PATH
 
 ## Setup
 
@@ -29,11 +28,13 @@ go build
 .\fshare.exe
 ```
 
-You will be prompted for:
+You will provide:
 
-- Cloudflare Tunnel ID
+- Tunnel token
 - Tunnel hostname
 - Local port (default 8080)
+
+After successful setup, Fshare starts immediately and appears in the system tray.
 
 ## Usage
 
@@ -46,8 +47,13 @@ You will be prompted for:
 .\fshare.exe uninstall
 ```
 
+Uninstall removes:
+
+- Context menu integration
+- Startup registration
+- App data under `%APPDATA%\Fshare` (database, logs, tunnel config, status, app-managed cloudflared)
+
 ## Notes
 
 - System does not store files, it stores paths to the files, so if files move, the sharable link will not work.
 - System is self hosted; Sharable links only work so long as host machine is on with system running.
-- If cloudflared is not available in PATH, the tunnel will not start.

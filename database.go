@@ -7,7 +7,6 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -59,22 +58,12 @@ func handleShare(path string) (string, error) {
 		return "", err
 	}
 
-	// Read hostname from config
-	configFile := filepath.Join(os.Getenv("APPDATA"), "Fshare", "tunnel.txt")
-	data, err := os.ReadFile(configFile)
+	cfg, err := loadTunnelConfig()
 	if err != nil {
 		return "http://localhost:8080/" + id, nil
 	}
 
-	config := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) == 2 {
-			config[parts[0]] = strings.TrimSpace(parts[1])
-		}
-	}
-
-	hostname := config["hostname"]
+	hostname := cfg.Hostname
 	if hostname == "" {
 		return "http://localhost:8080/" + id, nil
 	}

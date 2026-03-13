@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -20,12 +21,14 @@ import (
 )
 
 var (
-	appDataDir     string
-	sharesFile     string
-	configFile     string
-	isInstalled    bool
-	cloudflaredCmd *exec.Cmd
-	cloudflaredJob windows.Handle
+	appDataDir          string
+	sharesFile          string
+	configFile          string
+	isInstalled         bool
+	cloudflaredCmd      *exec.Cmd
+	cloudflaredJob      windows.Handle
+	cloudflaredExitCh   = make(chan error, 1)
+	cloudflaredStopping bool
 )
 
 const (
@@ -55,7 +58,14 @@ func main() {
 		switch os.Args[1] {
 		case "install":
 			// Handles installation through cmd window
-			handleInstall()
+			if !handleInstall() {
+				return
+			}
+			if err := runDaemonWithTray(); err != nil {
+				fmt.Println("Daemon error:", err)
+				waitForConsoleExit()
+			}
+			return
 		case "uninstall":
 			// Handles uninstallation through cmd window
 			// Return early to avoid reinstallation
@@ -85,7 +95,9 @@ func main() {
 	// Default behavior
 	isInstalled = checkInstalled()
 	if !isInstalled {
-		handleInstall()
+		if !handleInstall() {
+			return
+		}
 	}
 
 	if err := runDaemonWithTray(); err != nil {
@@ -93,48 +105,63 @@ func main() {
 	}
 }
 
-func handleInstall() {
+func handleInstall() bool {
 	if !isAdmin() {
 		if err := runAsAdmin("install"); err != nil {
+			fmt.Println("Failed to start elevated installer:", err)
+			waitForConsoleExit()
 			os.Exit(1)
 		}
-		return
+		return false
 	}
 
 	ensureConsole()
 	if err := installApp(); err != nil {
 		fmt.Println("Installation failed:", err)
-		fmt.Println("\nPress Enter to exit...")
-		fmt.Scanln()
+		fmt.Println("Rolling back partial installation artifacts...")
+		if cleanupErr := cleanupAfterFailedInstall(); cleanupErr != nil {
+			fmt.Println("Rollback warning:", cleanupErr)
+		}
+		writeRuntimeStatus("failed", "Installation failed", "", err.Error())
+		waitForConsoleExit()
 		os.Exit(1)
 	}
-	fmt.Println("Installation completed successfully!")
-	fmt.Println("\nPress Enter to exit...")
-	fmt.Scanln()
-	os.Exit(0)
+
+	fmt.Println("Installation completed successfully.")
+	fmt.Println("Fshare is starting now and will appear in the system tray.")
+	fmt.Println("If it does not appear, check %APPDATA%\\Fshare\\status.json and cloudflared.log.")
+	return true
 }
 
 func installApp() error {
-	// Prompt for tunnel configuration
 	fmt.Println("\n=== Cloudflare Tunnel Configuration ===")
-	fmt.Print("Enter your Cloudflare Tunnel ID: ")
-	var tunnelID string
-	fmt.Scanln(&tunnelID)
 
-	fmt.Print("Enter your tunnel hostname (e.g., example.yourdomain.com): ")
-	var hostname string
-	fmt.Scanln(&hostname)
+	cfg := TunnelConfig{Mode: tunnelModeToken, Port: "8080"}
+	fmt.Println("Enter your Cloudflare Tunnel token (NOT the tunnel ID).")
+	fmt.Println("Tip: copy only the token value from the cloudflared service install command.")
+	fmt.Print("Token: ")
+	fmt.Scanln(&cfg.Token)
+
+	fmt.Print("Enter your tunnel hostname (for generated links, e.g., example.yourdomain.com): ")
+	fmt.Scanln(&cfg.Hostname)
 
 	fmt.Print("Enter local port (default 8080): ")
-	var port string
-	fmt.Scanln(&port)
-	if port == "" {
-		port = "8080"
+	fmt.Scanln(&cfg.Port)
+	if strings.TrimSpace(cfg.Port) == "" {
+		cfg.Port = "8080"
 	}
 
-	// Create tunnel config
-	if err := createCloudflaredConfig(tunnelID, hostname, port); err != nil {
+	if err := createCloudflaredConfig(cfg); err != nil {
 		return fmt.Errorf("failed to create tunnel config: %v", err)
+	}
+
+	meta, err := ensureCloudflaredAvailable()
+	if err != nil {
+		return fmt.Errorf("failed to setup cloudflared: %v", err)
+	}
+
+	if err := verifyCloudflaredAuth(meta.CloudflaredPath, cfg); err != nil {
+		return fmt.Errorf("cloudflared precheck failed: %v", err)
 	}
 
 	if err := registerContextMenu(); err != nil {
@@ -144,12 +171,16 @@ func installApp() error {
 	if err := addToStartup(); err != nil {
 		return fmt.Errorf("failed to add to startup: %v", err)
 	}
+
+	writeRuntimeStatus("ready", "Installation completed. Starting application.", meta.CloudflaredPath, "")
 	return nil
 }
 
 func handleUninstall() {
 	if !isAdmin() {
 		if err := runAsAdmin("uninstall"); err != nil {
+			fmt.Println("Failed to start elevated uninstaller:", err)
+			waitForConsoleExit()
 			os.Exit(1)
 		}
 		return
@@ -158,13 +189,11 @@ func handleUninstall() {
 	ensureConsole()
 	if err := uninstallApp(); err != nil {
 		fmt.Println("Uninstallation failed:", err)
-		fmt.Println("\nPress Enter to exit...")
-		fmt.Scanln()
+		waitForConsoleExit()
 		os.Exit(1)
 	}
 	fmt.Println("Uninstallation completed successfully!")
-	fmt.Println("\nPress Enter to exit...")
-	fmt.Scanln()
+	waitForConsoleExit()
 	os.Exit(0)
 }
 
@@ -181,6 +210,18 @@ func uninstallApp() error {
 	if err := removeFromStartup(); err != nil {
 		return fmt.Errorf("failed to remove from startup: %v", err)
 	}
+
+	fmt.Println("Stopping running Fshare daemon (if active)...")
+	if err := stopRunningDaemonForUninstall(); err != nil {
+		return fmt.Errorf("failed to stop running daemon: %v", err)
+	}
+
+	fmt.Println("Removing application data...")
+	if err := removeAppDataWithRetry(getAppDataDir(), 12, 250*time.Millisecond); err != nil {
+		return fmt.Errorf("failed to remove app data directory: %v", err)
+	}
+
+	fmt.Println("Fshare registry entries and local data were removed.")
 
 	return nil
 }
@@ -263,11 +304,20 @@ func removeFromStartup() error {
 }
 
 func runDaemonWithTray() error {
-	detachConsole()
-	server, cleanup, err := createDaemonServer()
-	if err != nil {
+	writeRuntimeStatus("starting", "Starting Fshare daemon", "", "")
+	if err := writeDaemonPID(os.Getpid()); err != nil {
+		writeRuntimeStatus("failed", "Failed to write daemon PID", "", err.Error())
 		return err
 	}
+
+	server, cleanup, err := createDaemonServer()
+	if err != nil {
+		clearDaemonPID()
+		writeRuntimeStatus("failed", "Failed to start Fshare daemon", "", err.Error())
+		return err
+	}
+
+	detachConsole()
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -280,7 +330,7 @@ func runDaemonWithTray() error {
 	go func() {
 		err := server.ListenAndServe()
 		if err != nil && err != http.ErrServerClosed {
-			// Ignore server errors here; tray exit will clean up.
+			writeRuntimeStatus("failed", "HTTP server stopped unexpectedly", "", err.Error())
 		}
 	}()
 
@@ -295,6 +345,7 @@ func runDaemonWithTray() error {
 	}, func() {
 		_ = server.Shutdown(context.Background())
 		cleanup()
+		clearDaemonPID()
 	})
 
 	return nil
@@ -312,7 +363,9 @@ func createDaemonServer() (*http.Server, func(), error) {
 		_ = db.Close()
 	}
 
-	go startCloudflaredTunnel()
+	if err := startCloudflaredTunnel(); err != nil {
+		return nil, nil, fmt.Errorf("unable to start cloudflared tunnel: %w", err)
+	}
 	go monitorCloudflared()
 
 	mux := http.NewServeMux()
@@ -361,4 +414,68 @@ func detachConsole() {
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
 	freeConsole := kernel32.NewProc("FreeConsole")
 	freeConsole.Call()
+}
+
+func waitForConsoleExit() {
+	fmt.Println("\nPress Enter to close...")
+	var discard string
+	_, _ = fmt.Scanln(&discard)
+}
+
+func cleanupAfterFailedInstall() error {
+	_ = stopRunningDaemonForUninstall()
+	_ = unregisterContextMenu()
+	_ = removeFromStartup()
+
+	if err := removeAppDataWithRetry(getAppDataDir(), 12, 200*time.Millisecond); err != nil {
+		return fmt.Errorf("failed to remove app data after install failure: %w", err)
+	}
+
+	return nil
+}
+
+func stopRunningDaemonForUninstall() error {
+	pid, err := readDaemonPID()
+	if err != nil {
+		return nil
+	}
+
+	if pid == os.Getpid() {
+		return nil
+	}
+
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		clearDaemonPID()
+		return nil
+	}
+
+	if err := proc.Kill(); err != nil {
+		return err
+	}
+
+	for i := 0; i < 20; i++ {
+		if _, statErr := os.Stat(getDaemonPIDPath()); os.IsNotExist(statErr) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	clearDaemonPID()
+	return nil
+}
+
+func removeAppDataWithRetry(path string, attempts int, delay time.Duration) error {
+	var lastErr error
+
+	for i := 0; i < attempts; i++ {
+		if err := os.RemoveAll(path); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(delay)
+	}
+
+	return lastErr
 }
