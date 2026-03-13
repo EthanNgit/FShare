@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"mime"
 	"net/http"
@@ -32,7 +33,8 @@ var (
 )
 
 const (
-	APP_NAME = "Fshare"
+	APP_NAME    = "Fshare"
+	APP_VERSION = "v1.2"
 )
 
 func checkInstalled() bool {
@@ -336,8 +338,20 @@ func runDaemonWithTray() error {
 
 	systray.Run(func() {
 		systray.SetIcon(trayIcon)
-		systray.SetTooltip("Fshare running")
+		systray.SetTooltip(APP_NAME + " " + APP_VERSION)
+
+		mVersion := systray.AddMenuItem(APP_NAME+" "+APP_VERSION, "")
+		mVersion.Disable()
+
+		mStatus := systray.AddMenuItem("Tunnel: Starting...", "Current tunnel health")
+		mStatus.Disable()
+
+		systray.AddSeparator()
+
 		mQuit := systray.AddMenuItem("Quit", "Stop Fshare")
+
+		go pollTrayStatus(mStatus)
+
 		go func() {
 			<-mQuit.ClickedCh
 			systray.Quit()
@@ -408,6 +422,43 @@ func createDaemonServer() (*http.Server, func(), error) {
 
 	server := &http.Server{Addr: "127.0.0.1:8080", Handler: mux}
 	return server, cleanup, nil
+}
+
+func pollTrayStatus(item *systray.MenuItem) {
+	for {
+		label := trayStatusLabel()
+		item.SetTitle(label)
+		time.Sleep(3 * time.Second)
+	}
+}
+
+func trayStatusLabel() string {
+	data, err := os.ReadFile(getStatusPath())
+	if err != nil {
+		return "Tunnel: Unknown"
+	}
+
+	var s RuntimeStatus
+	if err := json.Unmarshal(data, &s); err != nil {
+		return "Tunnel: Unknown"
+	}
+
+	switch s.TunnelState {
+	case "running":
+		return "Tunnel: Healthy"
+	case "starting":
+		return "Tunnel: Starting..."
+	case "restarting":
+		return "Tunnel: Restarting..."
+	case "failed":
+		msg := s.Message
+		if len(msg) > 50 {
+			msg = msg[:50] + "..."
+		}
+		return "Tunnel: Error - " + msg
+	default:
+		return "Tunnel: Unknown"
+	}
 }
 
 func detachConsole() {
